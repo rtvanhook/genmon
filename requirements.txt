@@ -1,4 +1,5 @@
 Flask
+cheroot
 flask-compress
 configparser
 pyserial
@@ -17,7 +18,6 @@ ldap3
 pyasn1==0.6.5
 pyotp
 webauthn==2.7.0
-smbus
 psutil
 spidev
 bleson @ git+https://github.com/TheCellule/python-bleson

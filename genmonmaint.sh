@@ -2,7 +2,6 @@
 
 genmondir="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 linetoadd="@reboot sleep 30 && /bin/bash $genmondir/startgenmon.sh start"
-tempfile='/tmp/gmtemp'
 installnotice="This script will install libraries needed by genmon. \
 This script assumes you have already downloaded the genmon project via 'git'. \
 This script will optionally copy the config files to the configuration \
@@ -25,9 +24,13 @@ backup_opt=false
 restore_opt=false
 log_opt=false
 refresh_opt=false
+addonlibraries_opt=false
 update_opt=false
 noprompt_opt=false
 cleanpython_opt=false
+service_opt=""
+# where the systemd service is installed (changed by the tests)
+systemd_dir="${GENMON_SYSTEMD_DIR:-/etc/systemd/system}"
 copyfiles_opt=false
 update_os=false
 managedpackages=false
@@ -144,7 +147,7 @@ function checkpythonversion() {
 function checknewpythonversion() {
 
   local minimum
-  minimum=$(minpython "$(git show origin/master:genmonlib/program_defaults.py 2>/dev/null)")
+  minimum=$(minpython "$(genmongit show origin/master:genmonlib/program_defaults.py 2>/dev/null)")
   if ! pythonatleast "$minimum"; then
     echo "ERROR: The new version of genmon requires Python $minimum or later. This system has $("$pythoncommand" -V 2>&1). Genmon was not updated." >&2
     exit 1
@@ -163,6 +166,16 @@ function removestraypackages() {
   sudo "$pythoncommand" -c 'import sys; sys.path.insert(0, sys.argv[1]); from genloader import Loader; Loader.RemoveStrayPackages()' "$genmondir"
 }
 #-------------------------------------------------------------------------------
+# genmon's Python environment (genenv) belongs to the owner of the genmon
+# folder, not root, so genmon can install libraries without root (see
+# InstallLibrary in genloader.py). pip runs with sudo here, so the files it
+# added are given back afterwards. Nothing to do for the system Python.
+function fixenvowner() {
+  if [ "$managedpackages" = true ] && [ -d "$genmondir/genenv" ]; then
+    sudo chown -R "$(stat -c "%U:%G" "$genmondir")" "$genmondir/genenv"
+  fi
+}
+#-------------------------------------------------------------------------------
 # This function will update the pip libraries used
 function updatelibraries() {
 
@@ -170,7 +183,21 @@ function updatelibraries() {
   sudo "$pythoncommand" -m pip install --upgrade -r "$genmondir/requirements.txt" -U "$pipoptions"
   removestraypackages
   installgpio
+  fixenvowner
   echo "Done."
+}
+#-------------------------------------------------------------------------------
+# Install the libraries and OS packages the enabled add-ons need (genloader.py
+# -d). genloader.log gives this command when genmon, running without root,
+# could not install them itself.
+function installaddonlibraries() {
+
+  local result
+  echo "Installing the libraries for the enabled add-ons...."
+  sudo "$pythoncommand" "$genmondir/genloader.py" -d -c "$config_path"
+  result=$?
+  fixenvowner
+  return $result
 }
 
 #-------------------------------------------------------------------------------
@@ -254,6 +281,7 @@ function installgenmon() {
     sudo "$pythoncommand" -m pip install -r "$genmondir/requirements.txt" "$pipoptions"
     removestraypackages
     installgpio
+    fixenvowner
 
     sudo chmod 775 "$genmondir/startgenmon.sh"
     sudo chmod 775 "$genmondir/genmonmaint.sh"
@@ -322,29 +350,174 @@ function installgenmon() {
 }
 
 #-------------------------------------------------------------------------------
+# The systemd service of the copy of genmon with config folder $1, i.e.
+# genmon@etc-genmon.service for /etc/genmon (see systemd/genmon@.service).
+# Nothing if the system has no systemd. The same as in startgenmon.sh.
+function servicename() {
+  local folder
+  command -v systemd-escape >/dev/null 2>&1 || return 0
+  folder=$(realpath -m "$1" 2>/dev/null) || return 0
+  echo "genmon@$(systemd-escape --path "$folder").service"
+}
+#-------------------------------------------------------------------------------
+# The service for config folder $1, if it is installed (-S on)
+function installedservice() {
+  local name
+  command -v systemctl >/dev/null 2>&1 || return 0
+  name=$(servicename "$1")
+  if [ -n "$name" ] && [ -f "$systemd_dir/$name.d/genmon.conf" ]; then
+    echo "$name"
+  fi
+}
+#-------------------------------------------------------------------------------
+# The config folder a crontab line starts genmon with ($1): its -c, or
+# /etc/genmon
+function crontabconfig() {
+  local folder="/etc/genmon/"
+  if [[ "$1" =~ [[:space:]]-c[[:space:]]+([^[:space:]]+) ]]; then
+    folder="${BASH_REMATCH[1]}"
+  fi
+  realpath -m "$folder"
+}
+#-------------------------------------------------------------------------------
+# True if crontab line $1 starts this copy of genmon (config folder
+# $config_path). Other copies have their own lines.
+function crontabisthiscopy() {
+  [[ "$1" == *startgenmon.sh* ]] && [[ "$1" != \#* ]] && \
+    [ "$(crontabconfig "$1")" = "$(realpath -m "$config_path")" ]
+}
+#-------------------------------------------------------------------------------
+# Remove the crontab line that starts this copy of genmon at boot
+function removecrontabline() {
+  local current updated line removed=false
+  current=$(mktemp)
+  updated=$(mktemp)
+  # shellcheck disable=SC2024  # root's crontab, saved to a temp file
+  sudo crontab -l > "$current" 2>/dev/null
+  while IFS= read -r line || [ -n "$line" ]; do
+    if crontabisthiscopy "$line"; then
+      echo "Removing from crontab: $line" >&2
+      removed=true
+    else
+      printf '%s\n' "$line"
+    fi
+  done < "$current" > "$updated"
+  if [ "$removed" = true ]; then
+    sudo crontab "$updated"
+  fi
+  rm -f "$current" "$updated"
+}
+#-------------------------------------------------------------------------------
+# Start this copy of genmon at boot with a systemd service (-S on) instead
+# of crontab. Its settings (the genmon folder and Python) are in a file of
+# its own, so each copy of genmon has its own service.
+function installservice() {
+  local name dropin python
+  name=$(servicename "$config_path")
+  if [ -z "$name" ] || ! command -v systemctl >/dev/null 2>&1; then
+    echo "ERROR: this system does not have systemd, genmon is still started from crontab" >&2
+    return 1
+  fi
+  python=$(command -v "$pythoncommand")
+  dropin="$systemd_dir/$name.d"
+  echo "Installing the systemd service $name..."
+  # stopped first: the service starts it again
+  bash "$genmondir/startgenmon.sh" stop -c "$config_path"
+  sudo mkdir -p "$dropin"
+  sudo cp "$genmondir/systemd/genmon@.service" "$systemd_dir/genmon@.service"
+  printf '%s\n' "# written by genmonmaint.sh -S on, see genmon@.service" \
+    "[Service]" \
+    "Environment=\"GENMON_DIR=$genmondir\" \"GENMON_PYTHON=$python\"" \
+    "WorkingDirectory=$genmondir" | sudo tee "$dropin/genmon.conf" > /dev/null
+  if ! sudo systemctl daemon-reload || ! sudo systemctl enable --now "$name"; then
+    echo "ERROR: the systemd service could not be started, genmon is still started from crontab" >&2
+    sudo systemctl disable "$name" > /dev/null 2>&1
+    sudo rm -f "$dropin/genmon.conf"
+    sudo rmdir "$dropin" 2>/dev/null
+    sudo systemctl daemon-reload
+    bash "$genmondir/startgenmon.sh" start -c "$config_path"
+    return 1
+  fi
+  removecrontabline
+  echo "genmon is now started by the systemd service $name. To see it:"
+  echo "    systemctl status $name"
+  echo "    journalctl -u $name -b"
+}
+#-------------------------------------------------------------------------------
+# Go back to starting this copy of genmon from crontab (-S off)
+function removeservice() {
+  local name dropin
+  name=$(installedservice "$config_path")
+  if [ -z "$name" ]; then
+    echo "No genmon systemd service is installed for $config_path"
+    return 0
+  fi
+  dropin="$systemd_dir/$name.d"
+  echo "Removing the systemd service $name..."
+  sudo systemctl disable --now "$name"
+  # only our file: a user's own settings (systemctl edit) stay
+  sudo rm -f "$dropin/genmon.conf"
+  sudo rmdir "$dropin" 2>/dev/null
+  # the template is kept while another copy of genmon uses it
+  if ! compgen -G "$systemd_dir/genmon@*.service.d/genmon.conf" > /dev/null; then
+    sudo rm -f "$systemd_dir/genmon@.service"
+  fi
+  sudo systemctl daemon-reload
+  updatecrontab
+  bash "$genmondir/startgenmon.sh" start -c "$config_path"
+}
+#-------------------------------------------------------------------------------
+# Start this copy of genmon (config folder $config_path) at boot from root's
+# crontab: add its line, or correct it (e.g. an old "-p 3" or a moved genmon
+# folder). The lines of other copies of genmon are kept as they are.
 function updatecrontab() {
 
+    local service current updated line found=false changed=false
+    service=$(installedservice "$config_path")
+    if [ -n "$service" ]; then
+        echo "genmon is started by the systemd service $service, crontab not changed"
+        return 0
+    fi
+
+    current=$(mktemp)
+    updated=$(mktemp)
     # shellcheck disable=SC2024  # root's crontab, saved to a temp file
-    sudo crontab -l > $tempfile
-    result=$(grep -i "startgenmon.sh" $tempfile)
-    if [ "$result" == "" ]
-        then
-            echo "Updating crontab..."
-            echo "adding < $linetoadd > to crontab"
-            echo "$linetoadd" >> $tempfile
-            sudo crontab  $tempfile
-    elif [ "$result" != "$linetoadd" ]
-        then
-            echo "Crontab has an incorrect configuration, updating:"
-            echo "$result"
-            echo "to"
-            echo "$linetoadd"
-            sed -i "s~${result/\&\&/\\\&\\\&}~${linetoadd/\&\&/\\\&\\\&}~g" $tempfile
-            sudo crontab $tempfile
-        else
-            echo "Crontab already contains genmon start script:"
-            echo "$result"
+    sudo crontab -l > "$current" 2>/dev/null
+    # messages go to stderr: the lines written here are the new crontab
+    while IFS= read -r line || [ -n "$line" ]; do
+        if crontabisthiscopy "$line"; then
+            if [ "$found" = true ]; then
+                # it would start genmon twice
+                echo "Removing a second crontab entry for this copy of genmon: $line" >&2
+                changed=true
+                continue
+            fi
+            found=true
+            if [ "$line" != "$linetoadd" ]; then
+                echo "Crontab has an incorrect configuration, updating:" >&2
+                echo "$line" >&2
+                echo "to" >&2
+                echo "$linetoadd" >&2
+                line="$linetoadd"
+                changed=true
+            else
+                echo "Crontab already contains genmon start script:" >&2
+                echo "$line" >&2
+            fi
         fi
+        printf '%s\n' "$line"
+    done < "$current" > "$updated"
+
+    if [ "$found" = false ]; then
+        echo "Updating crontab..."
+        echo "adding < $linetoadd > to crontab"
+        echo "$linetoadd" >> "$updated"
+        changed=true
+    fi
+    if [ "$changed" = true ]; then
+        sudo crontab "$updated"
+    fi
+    rm -f "$current" "$updated"
 }
 
 #-------------------------------------------------------------------------------
@@ -391,6 +564,10 @@ function archivelogs() {
     sudo cp "$log_path"genneevo.log ./genmon_logs
     sudo cp "$log_path"genhalink.log ./genmon_logs
     sudo cp "$log_path"genhubitat.log ./genmon_logs
+    # the programs' console output (genloader.py), if any
+    for console_log in "$log_path"*_console.log "$log_path"*_console.log.1; do
+      [ -s "$console_log" ] && sudo cp "$console_log" ./genmon_logs
+    done
 
     tar -zcvf genmon_logs.tar.gz genmon_logs/
     sudo rm -r genmon_logs
@@ -461,9 +638,18 @@ function backupgenmon() {
     echo "Done."
 }
 #-------------------------------------------------------------------------------
+# git in genmon's folder. Run as root (e.g. an update from the web page) in a
+# folder owned by another user, git refuses to work ("dubious ownership")
+# unless the folder is in safe.directory. Given here for this command only, so
+# nothing is written to root's git config, and it works without $HOME (the
+# systemd service does not set it).
+function genmongit() {
+  git -c safe.directory='*' "$@"
+}
+#-------------------------------------------------------------------------------
 function githubhash(){
   cd "$genmondir" || return 1
-  git rev-parse --short HEAD
+  genmongit rev-parse --short HEAD
 }
 #-------------------------------------------------------------------------------
 # update genmon from the github repository
@@ -480,10 +666,9 @@ function updategenmon() {
       sudo touch "$UPDATE_HISTORY"
     fi
 
-    git config --global --add safe.directory '*'
-    git fetch origin
+    genmongit fetch origin
     checknewpythonversion
-    git reset --hard origin/master
+    genmongit reset --hard origin/master
     sudo chmod 775 "$genmondir/startgenmon.sh"
     sudo chmod 775 "$genmondir/genmonmaint.sh"
     sudo chown -R "$(stat -c "%U" "$genmondir")" "$genmondir"
@@ -507,6 +692,8 @@ function printhelp() {
   echo "  -b           Backup genmon configuration"
   echo "  -t           Specify full path of the backup to restore"
   echo "  -r           Refresh (update) required libraries"
+  echo "  -d           Install the libraries the enabled add-ons need"
+  echo "  -S on|off    Start genmon at boot with a systemd service (on) or from crontab (off)"
   echo "  -u           Update genmon to the latest version"
   echo "  -v           Display github hash for current source tree"
   echo "  -C           Remove *.pyc files (clean pre-compiled python files)"
@@ -522,7 +709,7 @@ function printhelp() {
 #-------------------------------------------------------------------------------
 # main entry
 
-while getopts ":hfbt:iruvnc:Csl:" opt; do
+while getopts ":hfbt:irduvnc:Csl:S:" opt; do
   #echo $OPTARG
   case ${opt} in
     h )
@@ -559,6 +746,16 @@ while getopts ":hfbt:iruvnc:Csl:" opt; do
     r )
       refresh_opt=true
       ;;
+    d )
+      addonlibraries_opt=true
+      ;;
+    S )
+      service_opt=$OPTARG
+      if [ "$service_opt" != "on" ] && [ "$service_opt" != "off" ]; then
+        echo "Invalid value for -S: $OPTARG (on or off)" 1>&2
+        exit 1
+      fi
+      ;;
     v ) 
       githubhash
       exit 0
@@ -575,9 +772,23 @@ while getopts ":hfbt:iruvnc:Csl:" opt; do
       printhelp
       exit 1
       ;;
+    : )
+      echo ""
+      echo "Option -$OPTARG needs a value" 1>&2
+      printhelp
+      exit 1
+      ;;
   esac
 done
 shift $((OPTIND -1))
+# every action is an option: a word such as "restart" (startgenmon.sh) would
+# otherwise be ignored and nothing done
+if [ $# -gt 0 ]; then
+  echo ""
+  echo "Unknown argument: $1 (genmonmaint.sh only takes options, use startgenmon.sh to start, stop or restart genmon)" 1>&2
+  printhelp
+  exit 1
+fi
 
 # -c and -l work with or without a trailing slash (the paths below are
 # built as folder + file name)
@@ -648,6 +859,11 @@ if [ "$refresh_opt" = true ] ; then
   env_deactivate
 fi
 
+if [ "$addonlibraries_opt" = true ] ; then
+  # an error status if a library could not be installed
+  installaddonlibraries || exit 1
+fi
+
 if [ "$update_opt" = true ] ; then
 
   if [ "$noprompt_opt" = true ] ; then
@@ -662,6 +878,12 @@ if [ "$update_opt" = true ] ; then
     esac
   fi
 fi
+if [ "$service_opt" = "on" ] ; then
+  installservice || exit 1
+elif [ "$service_opt" = "off" ] ; then
+  removeservice || exit 1
+fi
+
 if [ "$copyfiles_opt" = true ] ; then
   copyconffiles
 fi

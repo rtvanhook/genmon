@@ -16,8 +16,10 @@ import json
 import importlib.util
 import os
 import re
+import shlex
 import subprocess
 import sys
+import sysconfig
 import time
 from shutil import copyfile, move
 from subprocess import PIPE, Popen
@@ -30,7 +32,7 @@ except ImportError:  # Python 3.7, which genmon no longer supports (see PythonSu
 try:
     from genmonlib.myconfig import MyConfig
     from genmonlib.myfileutil import AtomicWrite
-    from genmonlib.mylog import SetupLogger
+    from genmonlib.mylog import ConsoleLogPath, MakeLogFolder, OpenConsoleLog, SetupLogger
     from genmonlib.mysupport import MySupport
     from genmonlib.program_defaults import ProgramDefaults
 
@@ -61,9 +63,13 @@ class Loader(MySupport):
         localinit=False,
         ConfigFilePath=ProgramDefaults.ConfPath,
         multi_instance=False,
+        install_libraries=False,
     ):
 
         self.Start = start
+        # only install the libraries the enabled modules need (-d)
+        self.InstallLibraries = install_libraries
+        self.LibrariesOK = True
         # True if more than one copy of genmon may run (multi_instance in genmon.conf)
         self.MultiInstance = multi_instance
         self.Stop = stop
@@ -95,6 +101,8 @@ class Loader(MySupport):
             self.bSystemIsNotLinux = True
         self.bSystemIsWindows = self.IsWindows()
 
+        # the modules' console logs go here too (LoadModule)
+        self.LogLocation = loglocation
         # log errors in this module to a file
         if log == None:
             self.log = SetupLogger(
@@ -161,10 +169,16 @@ class Loader(MySupport):
                     self.LogInfo("Error validating config file, Exiting")
                     sys.exit(2)
 
-            if self.Start:
-                if not self.CheckSystem():
+            if self.Start or self.InstallLibraries:
+                self.LibrariesOK = self.CheckSystem()
+                if not self.LibrariesOK:
                     # start anyway: the add-ons that need a missing library log it
                     self.LogInfo("Warning: one or more required libraries could not be installed")
+            if self.InstallLibraries:
+                if self.LibrariesOK:
+                    self.LogConsole("The libraries for the enabled modules are installed.")
+                else:
+                    self.LogConsole("One or more libraries could not be installed, see genloader.log")
 
             self.LoadOrder = self.GetLoadOrder()
 
@@ -261,6 +275,7 @@ class Loader(MySupport):
         LinuxOnly=False,
         MinPython=None,
         TestImport=False,
+        Apt=None,
     ):
 
         # ImportName is the module name used by importlib. InstallName is the
@@ -268,7 +283,10 @@ class Loader(MySupport):
         # Version is the minimum version (pip installs exactly that version if
         # the installed one is older). TestImport imports the library to check
         # it, instead of only finding it, for a library that can be installed
-        # but fail to import.
+        # but fail to import. Apt is a list of OS packages (apt-get) the
+        # library needs to install or run, e.g. ["libffi-dev"]; the build
+        # tools in BUILD_PACKAGES are checked for every library and need not
+        # be listed.
         return {
             "import": ImportName,
             "install": InstallName if InstallName != None else ImportName,
@@ -276,6 +294,7 @@ class Loader(MySupport):
             "linuxonly": LinuxOnly,
             "minpython": MinPython,
             "testimport": TestImport,
+            "apt": list(Apt) if Apt else [],
         }
 
     # ---------------------------------------------------------------------------
@@ -294,6 +313,7 @@ class Loader(MySupport):
         return {
             "base": [
                 self.LibraryDependency("flask"),  # Web server
+                self.LibraryDependency("cheroot"),  # Web server genserv runs Flask in
                 self.LibraryDependency("serial", "pyserial"),  # Serial
                 self.LibraryDependency("crcmod"),  # Modbus CRC
                 self.LibraryDependency("pyowm"),  # Open Weather API
@@ -546,7 +566,9 @@ class Loader(MySupport):
                         + " not installed. Attempting to install...."
                     )
                     if not self.bSystemIsNotLinux:
-                        self.CheckToolsNeeded()
+                        # pip is tried even when this fails: a wheel may not
+                        # need the build tools
+                        self.CheckToolsNeeded(Module)
                     if not self.InstallLibrary(Module["install"], version=Module["version"]):
                         self.LogInfo("Error: unable to install library " + Module["install"])
                         ErrorOccured = True
@@ -556,6 +578,12 @@ class Loader(MySupport):
 
             for removed in self.RemoveStrayPackages():
                 self.LogInfo("Removed " + removed + " (installed by a library by mistake)")
+            if ErrorOccured and not self.IsRoot() and not self.bSystemIsNotLinux:
+                self.LogInfo(
+                    "To install all the missing libraries run: bash "
+                    + shlex.quote(os.path.join(os.path.dirname(os.path.realpath(__file__)), "genmonmaint.sh"))
+                    + " -d -c " + shlex.quote(self.ConfigFilePath)
+                )
             return not ErrorOccured
         except Exception as e1:
             self.LogInfo("Error in CheckSystem: " + str(e1), LogLine=True)
@@ -581,6 +609,7 @@ class Loader(MySupport):
             except Exception:
                 continue  # not installed
             folders = set()
+            deleted = False  # the record still lists the files once removed
             for path in distribution.files or []:
                 parts = path.parts
                 if not parts or parts[0] != package:
@@ -590,10 +619,11 @@ class Loader(MySupport):
                 try:
                     if os.path.isfile(full):
                         os.remove(full)
+                        deleted = True
                 except OSError:
                     pass
-            if not folders:
-                continue
+            if not deleted:
+                continue  # nothing there (removed on an earlier start)
             top = str(distribution.locate_file(package))
             # compiled files Python made later (other versions) in the
             # package's own __pycache__ folders
@@ -635,33 +665,73 @@ class Loader(MySupport):
             return False
 
     # ---------------------------------------------------------------------------
-    # check for other tools that are needed by pip libraries
-    def CheckToolsNeeded(self):
-        try:
+    # OS packages pip may need to build a library that has no wheel for this
+    # system. Checked before every pip install on Linux.
+    BUILD_PACKAGES = ["cmake"]
 
-            command_list = ["cmake", "--version"]
-            if not self.ExecuteCommandList(command_list):
-                if not self.AptUpdated:
-                    command_list = ["sudo", "apt-get", "-yqq", "--allow-releaseinfo-change","update"]
-                    if not self.ExecuteCommandList(command_list):
-                        self.LogInfo("Error: Unable to run apt-get update. Retrying...")
-                        command_list = ["sudo", "apt-get", "-yqq", "update"]
-                        if not self.ExecuteCommandList(command_list):
-                            self.LogInfo("Error: Unable to run apt-get update. ")
-                    self.AptUpdated = True
-                self.LogInfo("Installing cmake...")
-                command_list = [
-                    "sudo",
-                    "DEBIAN_FRONTEND=noninteractive",
-                    "apt-get",
-                    "-yqq",
-                    "install",
-                    "cmake",
-                ]
-                if not self.ExecuteCommandList(command_list):
-                    self.LogInfo("Error: Unable to install cmake.")
+    # ---------------------------------------------------------------------------
+    # True when running as root (Linux and macOS). Without root, apt-get runs
+    # with "sudo -n", which works with passwordless sudo and fails at once,
+    # instead of asking for a password, without it.
+    @staticmethod
+    def IsRoot():
 
+        return hasattr(os, "geteuid") and os.geteuid() == 0
+
+    # ---------------------------------------------------------------------------
+    # the OS packages in Packages that are not installed (dpkg-query). An empty
+    # list when this is not known, e.g. on a system without dpkg.
+    def MissingAptPackages(self, Packages):
+
+        Missing = []
+        for Package in Packages:
+            try:
+                process = Popen(["dpkg-query", "-W", "-f=${Status}", Package], stdout=PIPE, stderr=PIPE)
+                output, _error = process.communicate()
+            except Exception:
+                return []   # no dpkg-query
+            if process.returncode != 0 or b"install ok installed" not in output:
+                Missing.append(Package)
+        return Missing
+
+    # ---------------------------------------------------------------------------
+    # install OS packages with apt-get. When that is not possible (no root and
+    # no passwordless sudo) the command to run is logged and False is returned.
+    def InstallAptPackages(self, Packages):
+
+        if not Packages:
             return True
+        Sudo = [] if self.IsRoot() else ["sudo", "-n"]
+        try:
+            if not self.AptUpdated:
+                command_list = Sudo + ["apt-get", "-yqq", "--allow-releaseinfo-change", "update"]
+                if not self.ExecuteCommandList(command_list):
+                    self.LogInfo("Error: Unable to run apt-get update. Retrying...")
+                    command_list = Sudo + ["apt-get", "-yqq", "update"]
+                    if not self.ExecuteCommandList(command_list):
+                        self.LogInfo("Error: Unable to run apt-get update. ")
+                self.AptUpdated = True
+            self.LogInfo("Installing " + " ".join(Packages) + "...")
+            command_list = Sudo + ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-yqq", "install"] + Packages
+            if self.ExecuteCommandList(command_list):
+                return True
+        except Exception as e1:
+            self.LogInfo("Error in InstallAptPackages: " + str(e1), LogLine=True)
+        self.LogInfo(
+            "Error: Unable to install " + " ".join(Packages)
+            + ". Install them with: sudo apt-get install " + " ".join(Packages)
+        )
+        return False
+
+    # ---------------------------------------------------------------------------
+    # install the OS packages a library needs (its "apt" list and the build
+    # tools) that are missing. False if some could not be installed.
+    def CheckToolsNeeded(self, Module=None):
+        try:
+            Packages = list(self.BUILD_PACKAGES)
+            if Module is not None:
+                Packages += [p for p in Module.get("apt", []) if p not in Packages]
+            return self.InstallAptPackages(self.MissingAptPackages(Packages))
         except Exception as e1:
             self.LogInfo("Error in CheckToolsNeeded: " + str(e1), LogLine=True)
             return False
@@ -689,26 +759,53 @@ class Loader(MySupport):
     def InstallBaseSoftware(self):
 
         try:
-            pipInstallProgram = "python3-pip"
-
-            self.LogInfo("Installing " + pipInstallProgram)
-
-            if not self.AptUpdated:
-                command_list = ["sudo", "apt-get", "-yqq", "--allow-releaseinfo-change", "update"]
-                if not self.ExecuteCommandList(command_list):
-                    self.LogInfo("Error: Unable to run apt-get update. Retrying..")
-                    command_list = ["sudo", "apt-get", "-yqq", "update"]
-                    if not self.ExecuteCommandList(command_list):
-                        self.LogInfo("Error: Unable to run apt-get update. Retrying..")
-                self.AptUpdated = True
-            command_list = ["sudo", "apt-get", "-yqq", "install", pipInstallProgram]
-            if not self.ExecuteCommandList(command_list):
-                self.LogInfo("Error: Unable to install " + pipInstallProgram)
-
-            return True
+            return self.InstallAptPackages(["python3-pip"])
         except Exception as e1:
             self.LogInfo("Error in InstallBaseSoftware: " + str(e1), LogLine=True)
             return False
+
+    # ---------------------------------------------------------------------------
+    # the log folder (loglocation in genmon.conf) for the log made before the
+    # Loader. An old install may still have genmon.conf in /etc/ until
+    # OneTimeMaint moves it to the config folder. The folder is made if needed
+    # (a new install's /var/log/genmon/); the default (/var/log/) if it can not be.
+    @staticmethod
+    def StartupLogLocation(ConfigFilePath, OldConfigPath="/etc/"):
+
+        ConfPath = ConfigFilePath
+        if not os.path.isfile(os.path.join(ConfigFilePath, "genmon.conf")) and os.path.isfile(
+            os.path.join(OldConfigPath, "genmon.conf")
+        ):
+            ConfPath = OldConfigPath
+        try:
+            LogLocation = MySupport.GetGenmonInitInfo(ConfPath)[1]
+            if MakeLogFolder(LogLocation):
+                return LogLocation
+        except Exception:
+            pass
+        return ProgramDefaults.LogPath
+
+    # ---------------------------------------------------------------------------
+    # the log used before the Loader sets up its own: genloader.log in the log
+    # folder (see StartupLogLocation) and the console, so a message printed at
+    # startup is kept when nothing reads the console (crontab). The console
+    # only on Windows, or when genloader.log can not be opened (e.g. without
+    # root); under systemd the console goes to the journal.
+    @staticmethod
+    def StartupLog(ConfigFilePath):
+
+        if not Loader.IsWindows():
+            try:
+                return SetupLogger(
+                    "genloader",
+                    os.path.join(Loader.StartupLogLocation(ConfigFilePath), "genloader.log"),
+                    stream=True,
+                )
+            except Exception as e1:
+                log = SetupLogger("genloader", "", stream=True)
+                log.error("Unable to open genloader.log: " + str(e1))
+                return log
+        return SetupLogger("genloader", "", stream=True)
 
     # ---------------------------------------------------------------------------
     @staticmethod
@@ -855,6 +952,50 @@ class Loader(MySupport):
         return True
 
     # ---------------------------------------------------------------------------
+    # the folder pip installs libraries in for this Python
+    @staticmethod
+    def PythonEnvPath():
+
+        return sysconfig.get_paths()["purelib"]
+
+    # ---------------------------------------------------------------------------
+    @classmethod
+    def PythonEnvWritable(cls):
+
+        try:
+            return os.access(cls.PythonEnvPath(), os.W_OK)
+        except Exception:
+            return False
+
+    # ---------------------------------------------------------------------------
+    # genmon's venv belongs to the owner of the genmon folder (genmonmaint.sh
+    # fixenvowner), so genmon can install libraries without root. Files pip
+    # added as root are given to the venv's owner. Nothing is done for the
+    # system Python or a venv root owns.
+    def KeepEnvOwner(self):
+
+        try:
+            if not self.IsRoot() or sys.prefix == sys.base_prefix:
+                return
+            Owner = os.stat(sys.prefix)
+            if Owner.st_uid == 0:
+                return
+            for Folder, Folders, Files in os.walk(sys.prefix):
+                for Name in Folders + Files:
+                    Path = os.path.join(Folder, Name)
+                    if os.lstat(Path).st_uid == 0:
+                        os.lchown(Path, Owner.st_uid, Owner.st_gid)
+        except Exception as e1:
+            self.LogInfo("Error in KeepEnvOwner: " + str(e1), LogLine=True)
+
+    # ---------------------------------------------------------------------------
+    # what to tell the user when pip could not run without root
+    @staticmethod
+    def PipHint(install_list):
+
+        return "Install it with: sudo " + " ".join(shlex.quote(part) for part in install_list)
+
+    # ---------------------------------------------------------------------------
     def InstallLibrary(self, libraryname, update=False, version=None, uninstall=False):
 
         try:
@@ -872,6 +1013,15 @@ class Loader(MySupport):
             else:
                 install_list = [sys.executable, "-m", "pip", "install", libraryname]
 
+            # without root pip can only install into a Python environment
+            # this user owns (e.g. genmon's venv)
+            if not self.IsRoot() and not self.PythonEnvWritable():
+                self.LogInfo(
+                    "Error: unable to install " + libraryname + ", this user can not write to "
+                    + self.PythonEnvPath() + ". " + self.PipHint(install_list)
+                )
+                return False
+
             process = Popen(install_list, stdout=PIPE, stderr=PIPE)
             output, _error = process.communicate()
 
@@ -883,7 +1033,10 @@ class Loader(MySupport):
                     + ": "
                     + str(_error)
                 )
+                if not self.IsRoot():
+                    self.LogInfo(self.PipHint(install_list))
                 return False
+            self.KeepEnvOwner()
             return True
 
         except Exception as e1:
@@ -1243,7 +1396,7 @@ class Loader(MySupport):
     # ---------------------------------------------------------------------------
     def StopModules(self):
 
-        self.LogConsole("Stopping....")
+        self.LogInfo("Stopping....")
         if not len(self.LoadOrder):
             self.LogInfo("Error, nothing to stop.")
             return False
@@ -1288,7 +1441,7 @@ class Loader(MySupport):
     # ---------------------------------------------------------------------------
     def StartModules(self):
 
-        self.LogConsole("Starting....")
+        self.LogInfo("Starting....")
 
         if not len(self.LoadOrder):
             self.LogInfo("Error, nothing to start.")
@@ -1360,26 +1513,38 @@ class Loader(MySupport):
                 args = None
 
             if args != None:
-                self.LogConsole("Starting " + fullmodulename + " " + args)
+                self.LogInfo("Starting " + fullmodulename + " " + args)
             else:
-                self.LogConsole("Starting " + fullmodulename)
+                self.LogInfo("Starting " + fullmodulename)
 
-            # genloader exits after starting the modules, so nothing would read a
-            # pipe; a module writing to a closed pipe gets BrokenPipeError
-            OutputStream = subprocess.DEVNULL
+            # the module's console output (stdout and stderr) goes to its console
+            # log, e.g. an error before its own log is set up. Not a pipe:
+            # genloader exits after starting the modules, so nothing would read
+            # it, and a module writing to a closed pipe gets BrokenPipeError
+            ConsoleLog = None
+            try:
+                ConsoleLog = OpenConsoleLog(ConsoleLogPath(self.LogLocation, modulename))
+            except Exception as e1:
+                self.LogInfo("Unable to open the console log for " + modulename + ": " + str(e1))
 
             executelist = [sys.executable, fullmodulename]
             if args != None:
                 executelist.extend(args.split())
             # This will make all the programs use the same config files
             executelist.extend(["-c", self.ConfigFilePath])
-            # close_fds=True
-            pid = subprocess.Popen(
-                executelist,
-                stdout=OutputStream,
-                stderr=OutputStream,
-                stdin=OutputStream,
-            )
+            try:
+                pid = subprocess.Popen(
+                    executelist,
+                    stdout=ConsoleLog if ConsoleLog is not None else subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT if ConsoleLog is not None else subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    # written as it happens, not when a buffer fills (or never,
+                    # if the program crashes)
+                    env=dict(os.environ, PYTHONUNBUFFERED="1"),
+                )
+            finally:
+                if ConsoleLog is not None:
+                    ConsoleLog.close()   # the module has its own copy
             return self.UpdatePID(modulename, pid.pid)
 
         except Exception as e1:
@@ -1425,12 +1590,13 @@ class Loader(MySupport):
                     LoadInfo.append("pkill")
                     if HardStop or self.HardStop:
                         LoadInfo.append("-9")
+                    # only this user's copies (root when started with sudo)
                     LoadInfo.append("-u")
-                    LoadInfo.append("root")
+                    LoadInfo.append(str(os.geteuid()))
                     LoadInfo.append("-f")
                     LoadInfo.append(modulename)
 
-            self.LogConsole("Stopping " + modulename)
+            self.LogInfo("Stopping " + modulename)
             process = Popen(LoadInfo, stdout=PIPE)
             process.communicate()
             return self.UpdatePID(modulename, "")
@@ -1560,28 +1726,23 @@ class Loader(MySupport):
 # ------------------main---------------------------------------------------------
 if __name__ == "__main__":
 
-    HelpStr = "\npython genloader.py [-s -r -x -z -c configfilepath]\n"
+    HelpStr = "\npython genloader.py [-s -r -x -z -d -c configfilepath]\n"
     HelpStr += "   Example: python genloader.py -s\n"
     HelpStr += "            python genloader.py -r\n"
     HelpStr += "\n      -s  Start Genmon modules"
     HelpStr += "\n      -r  Restart Genmon modules"
     HelpStr += "\n      -x  Stop Genmon modules"
     HelpStr += "\n      -z  Hard stop Genmon modules"
+    HelpStr += "\n      -d  Only install the libraries the enabled modules need"
     HelpStr += "\n      -c  Path of genmon.conf file i.e. /etc/"
     HelpStr += "\n \n"
-
-    if not MySupport.PermissionsOK():
-        print(
-            "You need to have root privileges to run this script.\nPlease try again, this time using 'sudo'. Exiting."
-        )
-        sys.exit(2)
 
     try:
         ConfigFilePath = ProgramDefaults.ConfPath
         opts, args = getopt.getopt(
             sys.argv[1:],
-            "hsrxzc:",
-            ["help", "start", "restart", "exit", "hardstop", "configpath="],
+            "hsrxzdc:",
+            ["help", "start", "restart", "exit", "hardstop", "dependencies", "configpath="],
         )
     except getopt.GetoptError:
         print(HelpStr)
@@ -1590,6 +1751,7 @@ if __name__ == "__main__":
     StopModules = False
     StartModules = False
     HardStop = False
+    InstallLibraries = False
 
     for opt, arg in opts:
         if opt == "-h":
@@ -1605,25 +1767,32 @@ if __name__ == "__main__":
         elif opt in ("-z", "--hardstop"):
             HardStop = True
             StopModules = True
+        elif opt in ("-d", "--dependencies"):
+            InstallLibraries = True
         elif opt in ("-c", "--configpath"):
             ConfigFilePath = arg
             ConfigFilePath = ConfigFilePath.strip()
 
-    if not StartModules and not StopModules:
+    if not StartModules and not StopModules and not InstallLibraries:
         print("\nNo option selected.\n")
         print(HelpStr)
         sys.exit(2)
 
+    # messages until the Loader sets up its own log
+    startlog = Loader.StartupLog(ConfigFilePath)
+
+    if not MySupport.PermissionsOK(ConfigFilePath, log=startlog):
+        sys.exit(2)
+
     if not Loader.IsWindows():
-        tmplog = SetupLogger("genloader", "/var/log/" + "genloader.log")
-        if Loader.OneTimeMaint(ConfigFilePath, tmplog):
+        if Loader.OneTimeMaint(ConfigFilePath, startlog):
             time.sleep(1.5)
     port, loglocation, multi_instance = MySupport.GetGenmonInitInfo(
         ConfigFilePath, log=None
     )
 
     if MySupport.IsRunning(os.path.basename(__file__), multi_instance=multi_instance):
-        print("\ngenloader already running.")
+        startlog.error("genloader already running.")
         sys.exit(2)
 
     LoaderObject = Loader(
@@ -1633,4 +1802,7 @@ if __name__ == "__main__":
         ConfigFilePath=ConfigFilePath,
         loglocation=loglocation,
         multi_instance=multi_instance,
+        install_libraries=InstallLibraries,
     )
+    if InstallLibraries:
+        sys.exit(0 if LoaderObject.LibrariesOK else 1)

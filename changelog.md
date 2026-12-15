@@ -1,6 +1,36 @@
 # Change Log
 All notable changes to this project will be documented in this file.
 
+## 2.0.6 -2026-12-13
+- Fixed the power log totals (estimated fuel in the tank, monthly kW hours, fuel and run hours, outage fuel) counting only the newest 8000 entries (about 22 hours of running), so the estimated fuel in the tank stopped going down after that. Totals now use the whole log. "Maximum Entries in Power Log" (max_powerlog_entries) is now "Maximum Power Log Entries Shown": it only limits the entries shown in the power graph or returned by power_log_json, which are now spread over the time period instead of being the newest only
+- Fixed the power log housekeeping reducing the log to its newest 8000 entries instead of removing entries older than three years. Once the log is 85% of its maximum size, entries older than three years are removed; if it is still 85% or more, the oldest entries are removed down to 70% of the maximum and a notice is sent. The log is no longer deleted when it reaches the maximum size, and housekeeping also runs while the generator is running
+- The default maximum power log size (kwlogmax) is now 5 MB (about 640 hours of running) instead of 15 MB. Existing installs keep their setting
+- The power log is read much faster at startup (about 30 times faster for a 15 MB log), and the estimated fuel in the tank no longer goes through the whole log each time it is shown
+- Initial steps toward running genmon without root. Installs that start genmon with sudo (all current installs) work as before
+- genmon, genloader and the add ons no longer require root on Linux. Without root they run when the user can write to the config folder, the log folder and the config files, and show a warning that the serial port, GPIO, I2C, Bluetooth and ports below 1024 need group membership or capabilities. Otherwise they stop and list what can not be written. The -h option now works without sudo
+- genloader: stopping a module by name now only stops the copies run by the current user (root when started with sudo)
+- New installs keep their log files in /var/log/genmon/ instead of directly in /var/log/ (loglocation in the genmon.conf installed). The folder is made on the first start. Existing installs are not changed: their genmon.conf keeps loglocation = /var/log/
+- genloader: the log made at startup, before genloader's settings are read, now goes to the log folder set in genmon.conf (loglocation) instead of always /var/log/
+- genloader: messages at startup (permission problems, "genloader already running") are now written to genloader.log as well as the console, since nothing reads the console when genmon is started from crontab. Starting and stopping each module is now recorded in genloader.log
+- genloader: the console output of each program it starts (e.g. an error before the program's own log is set up) is now saved in <program>_console.log in the log folder, with the previous run's output in <program>_console.log.1. It was thrown away before. genmon keeps these files under 256 KB, and they are included when log files are sent or archived (genmonmaint.sh -l) if not empty
+- genserv no longer writes a line for every web request to its console output
+- Added an optional systemd service to start genmon at boot instead of crontab: genmonmaint.sh -S on -c <config folder> (and -S off to go back to crontab). Each copy of genmon has its own service, named after its config folder (genmon@etc-genmon for /etc/genmon), so stopping one never stops another. With the service, startgenmon.sh and restart / update from the web page go through systemd, genloader's messages are in the journal (journalctl -u genmon@etc-genmon), and genmon starts once the network is up instead of after a fixed 30 seconds. Crontab stays the default; nothing changes unless -S on is used
+- Fixed genmonmaint.sh -i, with more than one copy of genmon on a system, replacing another copy's crontab entry instead of adding its own. Only the entry for the config folder being installed (-c) is added or corrected now, and a second entry for the same copy is removed
+- The web interface now runs in the cheroot web server, made for production use, instead of Flask's built-in development server (installed by genloader like the other libraries; if it can not be used, genserv falls back to the Flask server and logs why). Clients that connect and then stall, sending nothing or stopping in the middle of the HTTPS handshake, no longer hold up anyone else: they wait without using one of the server's 20 worker threads, and are dropped after 10 seconds idle or 30 seconds in the handshake. Plain HTTP sent to the HTTPS port gets a message saying to use https. genserv.log shows which web server is running at each start, for example "Web server: cheroot 11.1.2, 20 threads, timeout 10 seconds, port 8443 (HTTPS)" or "Web server: Flask (Werkzeug 3.1.9), port 8000 (HTTP)"
+- New genmon.conf settings for the web server, not shown in the web interface: web_threads (requests handled at the same time, default 20), web_timeout (seconds to wait on a client that stops sending, default 10) and web_use_flask (True runs the web interface in Flask's built-in server instead of cheroot, default False). An invalid value is logged and the default used
+- Added Behind a Reverse Proxy to Advanced settings (web_behind_proxy, default off): turn it on when the web interface is reached through a reverse proxy such as Caddy or nginx. genserv then uses the X-Forwarded-For, X-Forwarded-Proto and X-Forwarded-Host headers from the proxy, so passkeys work with the name the browser uses. See the wiki, Appendix V
+- Added HTTPS Handshake Timeout to Advanced settings (web_handshake_timeout): seconds a new HTTPS connection gets to finish its handshake, default 30
+- A custom HTTPS certificate that can not be loaded (e.g. a key that does not match the certificate) now falls back to a self-signed certificate, as a missing certificate file already did. genserv exited before, leaving no web interface
+- Requests larger than 11 MB are refused before they are read. The configuration upload (10 MB at most) read the whole file into memory before checking its size
+- Fixed updating genmon (from the web page or genmonmaint.sh -u) when genmon is started by the systemd service: git refused to update the folder ("$HOME not set", "detected dubious ownership"), so nothing was updated. genmonmaint.sh no longer adds safe.directory '*' to root's git config on every update; it is given to each git command instead
+- Fixed logging in with an authenticator app code when MFA was set up with an older version of genmon and pyotp 2.12.0 to 2.12.2 is installed: those versions refuse the 80 bit secrets older genmon versions made, so every code was rejected. Such a secret still works, and genserv.log suggests turning MFA off and on again for a stronger one. A short secret that is not in use (MFA not set up) is replaced at startup, which also stops the "Error setting up 2FA: Secrets must be at least 112 bits" message
+- genmonmaint.sh now stops with an error on a word it does not know, such as restart. It ignored it before and did nothing, so genmonmaint.sh restart looked like it worked (startgenmon.sh starts, stops and restarts genmon)
+- genloader: a library in the dependency list can now name the OS packages it needs (Apt), which are installed with apt-get when the library is installed. The build tools (cmake) are now checked with dpkg
+- genloader without root: OS packages are installed with passwordless sudo when available (it never waits for a password), and libraries with pip when the user owns genmon's Python environment. What can not be installed is logged with the command to run, and a single command that installs all of them: genmonmaint.sh -d
+- Added genmonmaint.sh -d and genloader.py -d: install the libraries and OS packages the enabled add ons need, without starting or stopping genmon
+- genmonmaint.sh -i and -r now give genmon's Python environment (genenv) to the owner of the genmon folder, as an update (-u) already did, and genloader keeps the libraries it installs as root owned by that user, so genmon can install libraries without root later
+- Home Assistant: fixed Evolution / Nexus creating a second Utility Voltage Maximum and Utility Voltage Minimum entity from the Outage page. The existing Utility Voltage Max / Min entities are renamed Utility Voltage Maximum / Minimum (the entity IDs do not change). The extra entities stop updating and can be deleted in Home Assistant (#1612, thanks @el0552t)
+
 ## 2.0.5 -2026-12-01
 - Evolution: Load Imbalance is now part of the standard status data (Status > Engine), so MQTT and Home Assistant get it again after it was removed from Experimental Sensors in 2.0.3 (#1600, thanks @inventor7777)
 - Evolution: the Load Imbalance gauge is now always shown for air cooled units and external CTs. Unbalanced Load Capacity now only sets the warning threshold (zero still means no warnings) and the gauge warning zone (30% if zero)
@@ -11,12 +41,20 @@ All notable changes to this project will be documented in this file.
 - Security: a web UI command with a parameter can no longer run a second command added to the parameter. A request to genmon now runs one command (an email subject can still hold several)
 - Fixed a maintenance journal note that contained a command name (e.g. clear_maint_log) running that command
 - Security: wrong MFA codes now count toward the login lockout even when the password is entered again before each code
+- Security: an empty user name and password no longer log in to the web UI when an account is not set up (for example the read only account, or the admin account when only LDAP login is used) (#1608, thanks Peter Wilfahrt @p-w)
 - Fixed LDAP login failing for every user when only one of ldap_admingroup and ldap_readonlygroup is set
 - Security: restoring a backup now refuses an archive with links or files outside genmon_backup/, or larger than 256 MB unpacked. genmonmaint.sh -t now returns an error when the restore fails
 - Fixed custom controller buttons: when several buttons are sent in one command, all of them now run (only the first ran). They are all checked before any runs, and a failed button stops the ones after it
 - Added model ID for Power Zone 200 18kw
 - H-100: on single phase units the generator voltages and the HTS/MTS/STS switch utility voltages are now named L1-N, L2-N and L1-L2 (they were named A-B, B-C and C-A, but the controller reports line to neutral and line to line on single phase). MQTT topics and Home Assistant entities for these values change name on single phase units; the SNMP OIDs are unchanged (SNMP MIB entries can now list "alt_keywords")
 - H-100: the controller's total kW hours are now shown in Maintenance > Service, when the controller provides them
+- Home Assistant: Output Frequency is now published for H-100, Power Zone, Basler and ComAp, not only Evolution/Nexus (#1605, thanks @WestCoast2021)
+- Added "Use 24 Hour Time" (use24hourtime) to show 24 hour time in the web UI clocks, the exercise time and service journal time inputs, and email time stamps. The web UI clocks no longer follow "Use Metric Units" (#1605, thanks @WestCoast2021)
+- Custom controllers: the "Unknown Base State" report is no longer sent when the registers for the engine, generator and switch states have not been read (for example when communication with the controller is failing)
+- Briggs & Stratton GC-1030 series: Generator Status now shows "Generating" during an outage on controllers that report Auto mode while running on load (it was blank)
+- Briggs & Stratton GC-1030 series: Load Total Percent was shown 10 times too low
+- Briggs & Stratton GC-1030 series: a controller firmware version with a two digit minor number was shown with an extra zero (3.18 was shown as 3.018)
+- Briggs & Stratton GC-1030 series, three phase: the L3 Frequency gauge showed the L2 frequency, and the L3-L1 voltages were named L3-L2 (gauge) and Utility L2-L3 (Status > Line). MQTT topics and Home Assistant entities for these two voltages change name on three phase units
 
 ## 2.0.4 -2026-11-19
 - Added initial support for Kohler APM402
@@ -128,6 +166,10 @@ All notable changes to this project will be documented in this file.
 - Tests: added Evolution 2.0 and Power Zone 200 register captures for the simulator tests; tests/sim/anonymize_capture.py now also replaces the serial number in captures that store the registers as "Holding"
 - Fixed the Service Journal new entry time defaulting to UTC instead of the browser's local time (#1596, thanks @djmike3404)
 - Added a JSON Keys setting to genmqttin (MQTT Sensor Input) so values can be imported from topics that publish a JSON object, such as Shelly, Tasmota or Zigbee2MQTT devices. One topic can feed several sensors (#1597, thanks @dennis48755)
+- genmopeka: a warning is now logged (and sent as a notice when notices are enabled) when a Mopeka sensor sends no new reading for 15 minutes or three poll cycles, whichever is longer. Before, the last tank level was sent with no warning when the Bluetooth adapter stopped receiving (#1610)
+- genmopeka: when the Bluetooth adapter does not respond, the log now says so once, with how to restart it, instead of "[Errno 110] Connection timed out" every scan (#1610)
+- genloader: "Removed bleson ... (installed by a library by mistake)" is no longer logged on every start, only when the files are removed
+
 
 
 ## 2.0.3 -2026-10-07

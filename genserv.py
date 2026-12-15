@@ -10,11 +10,13 @@
 
 from __future__ import print_function
 
+import base64
 import collections
 import errno
 import hashlib
 import hmac
 import json
+import logging
 import os
 import os.path
 import secrets
@@ -39,6 +41,8 @@ try:
         session,
         url_for,
     )
+    from werkzeug.exceptions import RequestEntityTooLarge
+    from werkzeug.middleware.proxy_fix import ProxyFix
 except Exception as e1:
     print(
         "\n\nThis program requires the Flask library. Please see the project documentation at https://github.com/jgyates/genmon.\n"
@@ -55,6 +59,26 @@ except Exception as e1:
     print("Error: " + str(e1))
     sys.exit(2)
 
+# pyotp 2.12 refuses MFA secrets shorter than 112 bits. Older versions of genmon
+# made 80 bit (16 character) secrets.
+MFA_MIN_SECRET_BITS = 112
+
+
+def MFASecretBits(secret):
+    """Length of a base32 MFA secret in bits, 0 if it is not valid base32"""
+    try:
+        return len(base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)) * 8
+    except Exception:
+        return 0
+
+
+class LegacyTOTP(pyotp.TOTP):
+    """TOTP for a short secret already in an authenticator app, without
+    pyotp's minimum length"""
+
+    def byte_secret(self):
+        return base64.b32decode(self.secret + "=" * (-len(self.secret) % 8), casefold=True)
+
 try:
     from genmonlib.myclient import ClientInterface
     from genmonlib.myconfig import MyConfig
@@ -63,6 +87,7 @@ try:
     from genmonlib.mysupport import MySupport
     from genmonlib.myplatform import MyPlatform
     from genmonlib.program_defaults import ProgramDefaults
+    from genmonlib import mywebserver
     from genmonlib.genservsettings import (
         ADDON_CHECKS,
         ADDONS,
@@ -124,6 +149,9 @@ if os.path.isfile(
     import genservext  # noqa: F401  (runs the site's extension)
 
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 300
+# Flask refuses a larger request before reading it (the web server, cheroot,
+# has the same limit; this one is for Flask's own server)
+app.config["MAX_CONTENT_LENGTH"] = mywebserver.MAX_REQUEST_BODY
 
 
 # -------------------------------------------------------------------------------
@@ -304,6 +332,15 @@ class GenServ(MySupport):
         self.OldHTTPPort = None
         self.ListenIPAddress = "0.0.0.0"
         self.RedirectServer = None
+        self.WebServer = None
+        # genmon.conf web_threads and web_timeout (the cheroot web server only)
+        self.WebThreads = mywebserver.WEB_THREADS
+        self.WebTimeout = mywebserver.SOCKET_TIMEOUT
+        # genmon.conf web_use_flask: Flask's own web server instead of cheroot
+        self.UseFlaskServer = False
+        # genmon.conf web_behind_proxy: trust the X-Forwarded-* headers from a
+        # reverse proxy in front of the web interface
+        self.BehindProxy = False
         self.favicon = "favicon.ico"
         self.AppPath = ""
 
@@ -477,10 +514,90 @@ class GenServ(MySupport):
     # start the web server, does not return until the server stops
     def Run(self):
 
+        # werkzeug writes a line for every request to the console, which
+        # genloader saves in genserv_console.log; keep its warnings and errors
+        logging.getLogger("werkzeug").setLevel(logging.WARNING)
+
         if self.bUseSecureHTTP and self.OldHTTPPort is not None and self.OldHTTPPort != self.HTTPPort:
             t = threading.Thread(target=self.StartHTTPRedirectServer, daemon=True)
             t.start()
 
+        if self.BehindProxy:
+            # The proxy's X-Forwarded-For, -Proto and -Host headers give the
+            # browser's address and the https://name it used, e.g. for the
+            # passkey origin check. Only one proxy is trusted.
+            app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+            self.LogError("web_behind_proxy is set in genmon.conf, using the X-Forwarded headers from the reverse proxy")
+
+        if self.SSLContext is not None:
+            WebSSLContext = self.LoadSSLContext(self.SSLContext)
+            if WebSSLContext is None:
+                # e.g. a custom key that doesn't match its certificate. Like a
+                # missing certificate file: keep the web interface reachable.
+                self.LogError("Unable to use the HTTPS certificate: reverting to self signed cert.")
+                WebSSLContext = self.LoadSSLContext(self.generate_adhoc_ssl_context() or "adhoc")
+            if WebSSLContext is None:
+                self.LogError("Unable to create a self signed certificate, the web server can not start")
+                sys.exit(1)
+            self.SSLContext = WebSSLContext
+
+        if self.UseFlaskServer:
+            self.LogError("web_use_flask is set in genmon.conf, using the Flask web server")
+            return self.RunFlaskServer()
+
+        if not mywebserver.Available():
+            self.LogError(
+                "The cheroot library is not available ("
+                + str(mywebserver.CHEROOT_IMPORT_ERROR)
+                + "), using the Flask web server"
+            )
+            return self.RunFlaskServer()
+
+        self.LogError(
+            "Web server: cheroot "
+            + mywebserver.PackageVersion("cheroot")
+            + ", "
+            + str(self.WebThreads)
+            + " threads, timeout "
+            + str(self.WebTimeout)
+            + " seconds, "
+            + self.WebServerAddress()
+        )
+        for attempt in (1, 2):
+            self.WebServer = mywebserver.WebServer(
+                app,
+                self.ListenIPAddress,
+                self.HTTPPort,
+                ssl_context=self.SSLContext,
+                log_error=self.LogError,
+                log_debug=self.LogDebug,
+                handshake_timeout=self.TLSHandshakeTimeout,
+                threads=self.WebThreads,
+                timeout=self.WebTimeout,
+            )
+            try:
+                self.WebServer.run()
+                return
+            except Exception as e1:
+                self.LogErrorLine("Error in the web server: " + str(e1))
+                if not mywebserver.AddressInUse(e1):
+                    sys.exit(1)
+                if attempt == 2:
+                    sys.exit(0)
+                # retry once
+                self.LogError("Retrying the web server")
+                time.sleep(2)
+
+    # ------------ GenServ::WebServerAddress--------------------------------------
+    # port and protocol, for the web server log line
+    def WebServerAddress(self):
+        return "port " + str(self.HTTPPort) + (" (HTTPS)" if self.SSLContext is not None else " (HTTP)")
+
+    # ------------ GenServ::RunFlaskServer---------------------------------------
+    # Flask's own web server, used if cheroot can not be used
+    def RunFlaskServer(self):
+
+        self.LogError("Web server: Flask (Werkzeug " + mywebserver.PackageVersion("werkzeug") + "), " + self.WebServerAddress())
         WebSSLContext = self.SSLContext
         WebRequestHandler = None
         if self.SSLContext is not None:
@@ -602,6 +719,7 @@ class GenServ(MySupport):
                 + str(e1)
             )
 
+    # --------------------------------------------------------------------------
     def DeferTLSHandshake(self, ssl_context):
         """Returns (context, deferred): an SSL context that leaves the TLS handshake
         of each connection to the thread that handles it (see
@@ -614,17 +732,8 @@ class GenServ(MySupport):
         connection until that client goes away, which may be never. tests/test_web_stall.py
         reproduces it. On any error the context is returned unchanged."""
         try:
-            import ssl
-
-            from werkzeug.serving import generate_adhoc_ssl_context as _wz_adhoc
-            from werkzeug.serving import load_ssl_context
-
-            context = ssl_context
-            if isinstance(context, tuple):
-                context = load_ssl_context(*context)
-            elif context == "adhoc":
-                context = _wz_adhoc()
-            if not isinstance(context, ssl.SSLContext):
+            context = self.LoadSSLContext(ssl_context)
+            if context is None:
                 return ssl_context, False
 
             wrap_socket = context.wrap_socket
@@ -640,6 +749,47 @@ class GenServ(MySupport):
         except Exception as e1:
             self.LogErrorLine("Error in DeferTLSHandshake: " + str(e1))
             return ssl_context, False
+
+    # -------------------------------------------------------------------------------
+    def ReadIntSetting(self, name, default, minimum, maximum):
+        """Whole number setting name from genmon.conf, default if it is not there
+        or not a number from minimum to maximum (logged)."""
+        config = self.ConfigFiles[self.GENMON_CONFIG]
+        if not config.HasOption(name):
+            return default
+        value = config.ReadValue(name, default="")
+        try:
+            number = int(str(value).strip())
+            if minimum <= number <= maximum:
+                return number
+        except ValueError:
+            pass
+        self.LogError(
+            "Invalid value for %s in genmon.conf: %s (a number from %d to %d), using %d"
+            % (name, value, minimum, maximum, default)
+        )
+        return default
+
+    # -------------------------------------------------------------------------------
+    def LoadSSLContext(self, ssl_context):
+        """self.SSLContext (an ssl.SSLContext, a (certificate file, key file)
+        tuple or "adhoc") as an ssl.SSLContext, or None if it can't be loaded."""
+        try:
+            import ssl
+
+            from werkzeug.serving import generate_adhoc_ssl_context as _wz_adhoc
+            from werkzeug.serving import load_ssl_context
+
+            context = ssl_context
+            if isinstance(context, tuple):
+                context = load_ssl_context(*context)
+            elif context == "adhoc":
+                context = _wz_adhoc()
+            if isinstance(context, ssl.SSLContext):
+                return context
+        except Exception as e1:
+            self.LogErrorLine("Error loading the HTTPS certificate: " + str(e1))
+        return None
 
     # -------------------------------------------------------------------------------
     def MakeTLSHandshakeRequestHandler(self):
@@ -1257,6 +1407,18 @@ class GenServ(MySupport):
                     "wait_for_init_seconds", return_type=int, default=15
                     )
 
+            # web server tuning, only in genmon.conf (not in the web interface)
+            self.WebThreads = self.ReadIntSetting("web_threads", mywebserver.WEB_THREADS, 2, 200)
+            self.WebTimeout = self.ReadIntSetting("web_timeout", mywebserver.SOCKET_TIMEOUT, 1, 300)
+            self.TLSHandshakeTimeout = self.ReadIntSetting(
+                "web_handshake_timeout", GenServ.TLSHandshakeTimeout, 1, 300)
+            self.UseFlaskServer = self.ConfigFiles[self.GENMON_CONFIG].ReadValue(
+                "web_use_flask", return_type=bool, default=False
+            )
+            self.BehindProxy = self.ConfigFiles[self.GENMON_CONFIG].ReadValue(
+                "web_behind_proxy", return_type=bool, default=False
+            )
+
             self.bUseMFA = self.ConfigFiles[self.GENMON_CONFIG].ReadValue(
                 "usemfa", return_type=bool, default=False
             )
@@ -1284,6 +1446,22 @@ class GenServ(MySupport):
             if self.SecretMFAKey == None or self.SecretMFAKey == "":
                 self.SecretMFAKey = str(pyotp.random_base32())
                 self.ConfigFiles[self.GENMON_CONFIG].WriteValue("secretmfa", str(self.SecretMFAKey))
+
+            SecretBits = MFASecretBits(self.SecretMFAKey)
+            if 0 < SecretBits < MFA_MIN_SECRET_BITS:
+                if self.bMfaEnrolled:
+                    # in an authenticator app: keep it, see MakeTOTP
+                    self.LogError(
+                        "The MFA secret is " + str(SecretBits) + " bits, made by an older version of genmon. "
+                        "It still works; for a stronger one turn MFA off and save, then turn it on, "
+                        "save and scan the new QR code")
+                else:
+                    # MFA is not set up, so no app has it yet
+                    self.SecretMFAKey = str(pyotp.random_base32())
+                    self.ConfigFiles[self.GENMON_CONFIG].WriteValue("secretmfa", str(self.SecretMFAKey))
+                    self.LogError(
+                        "Replaced the " + str(SecretBits) + " bit MFA secret made by an older version of genmon "
+                        "with a " + str(MFASecretBits(self.SecretMFAKey)) + " bit one (MFA is not set up)")
 
             self.SetupMFA()
 
@@ -1514,7 +1692,7 @@ class GenServ(MySupport):
             self.LogErrorLine("Error setting up mail for 2FA (ConfigFilePath=" + str(self.ConfigFilePath) + "): " + str(e1))
             account = "genmon"
         try:
-            self.MFA_URL = pyotp.totp.TOTP(self.SecretMFAKey).provisioning_uri(
+            self.MFA_URL = self.MakeTOTP().provisioning_uri(
                 name=account, issuer_name="Genmon"
             )
         except Exception as e1:
@@ -1807,7 +1985,7 @@ class GenServ(MySupport):
                 mfa_url_value = self.MFA_URL
                 if not mfa_url_value and self.SecretMFAKey:
                     try:
-                        mfa_url_value = pyotp.totp.TOTP(self.SecretMFAKey).provisioning_uri(
+                        mfa_url_value = self.MakeTOTP().provisioning_uri(
                             "genmon", issuer_name="Genmon"
                         )
                     except Exception:
@@ -2046,6 +2224,9 @@ class GenServ(MySupport):
                 smtpauth_disable=smtpauth_disable,
                 use_html=use_html,
                 verify_cert=verify_cert,
+                use_24_hour_time=self.ConfigFiles[self.GENMON_CONFIG].ReadValue(
+                    "use24hourtime", return_type=bool, default=False
+                ),
             )
             return jsonify({"message": ReturnMessage})
         except Exception as e1:
@@ -2613,7 +2794,12 @@ class GenServ(MySupport):
             if not self.HasWriteAccess():
                 return jsonify({"status": "error", "message": "Write access required."}), 403
 
-            if "file" not in request.files:
+            try:
+                files = request.files
+            except RequestEntityTooLarge:
+                # more than MAX_CONTENT_LENGTH, refused before it was read
+                return jsonify({"status": "error", "message": "File too large. Maximum size is 10 MB."}), 413
+            if "file" not in files:
                 return jsonify({"status": "error", "message": "No file provided."}), 400
 
             f = request.files["file"]
@@ -3035,6 +3221,9 @@ class GenServ(MySupport):
         admin_pass_ok = secrets.compare_digest(submitted_pass, self.HTTPAuthPass or "")
         ro_user_ok = secrets.compare_digest(submitted_user, (self.HTTPAuthUser_RO or "").lower())
         ro_pass_ok = secrets.compare_digest(submitted_pass, self.HTTPAuthPass_RO or "")
+        # an account that is not set up (None) must never match an empty login
+        admin_user_ok = admin_user_ok and bool(self.HTTPAuthUser) and self.HTTPAuthPass is not None
+        ro_user_ok = ro_user_ok and bool(self.HTTPAuthUser_RO) and self.HTTPAuthPass_RO is not None
 
         if admin_user_ok and admin_pass_ok:
             if not self.bUseMFA:
@@ -3275,12 +3464,20 @@ class GenServ(MySupport):
         session.pop("provisional_login", None)
         session.pop("provisional_write_access", None)
 
+    # ---------------------MakeTOTP--------------------------------------------------
+    # TOTP for the MFA secret. A short secret from an older genmon that is
+    # already in an authenticator app is still accepted (pyotp 2.12 refuses it).
+    def MakeTOTP(self):
+        if 0 < MFASecretBits(self.SecretMFAKey) < MFA_MIN_SECRET_BITS:
+            return LegacyTOTP(self.SecretMFAKey, interval=30)
+        return pyotp.TOTP(self.SecretMFAKey, interval=30)
+
     # ---------------------ValidateOTP-----------------------------------------------
     def ValidateOTP(self, password):
 
         if self.bUseMFA:
             try:
-                TimeOTP = pyotp.TOTP(self.SecretMFAKey, interval=30)
+                TimeOTP = self.MakeTOTP()
                 # valid_window=2 accepts codes from ±2 time steps (covers ~2 min)
                 # so email-delivered codes remain valid while the user reads & types.
                 return TimeOTP.verify(password, valid_window=2)
@@ -3292,7 +3489,7 @@ class GenServ(MySupport):
     def GetOTP(self):
         try:
             if self.bUseMFA:
-                TimeOTP = pyotp.TOTP(self.SecretMFAKey, interval=30)
+                TimeOTP = self.MakeTOTP()
                 OTP = TimeOTP.now()
                 msgbody = "\nThis password will expire in 30 seconds: " + str(OTP)
                 self.mail.sendEmail("Generator Monitor login one time password", msgbody)
@@ -3309,7 +3506,7 @@ class GenServ(MySupport):
             code = (request.json or {}).get("code", "").strip()
             if not code or len(code) != 6 or not code.isdigit():
                 return jsonify(status="error", msg="Enter a 6-digit code"), 400
-            totp = pyotp.TOTP(self.SecretMFAKey, interval=30)
+            totp = self.MakeTOTP()
             if totp.verify(code, valid_window=1):
                 self.bMfaEnrolled = True
                 self.ConfigFiles[self.GENMON_CONFIG].WriteValue("mfa_enrolled", "True")
@@ -3336,7 +3533,7 @@ class GenServ(MySupport):
                 self.LastOTPSendTime = now
             if not self.bUseMFA:
                 return jsonify(status="error", msg="MFA is not enabled"), 400
-            TimeOTP = pyotp.TOTP(self.SecretMFAKey, interval=30)
+            TimeOTP = self.MakeTOTP()
             OTP = TimeOTP.now()
             msgbody = "\nThis password will expire in 30 seconds: " + str(OTP)
             # Send synchronously so SMTP errors are reported to the user

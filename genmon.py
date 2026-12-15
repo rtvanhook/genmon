@@ -17,6 +17,7 @@ from __future__ import (  # For python 3.x compatibility with print function
 import collections
 import datetime
 import getopt
+import glob
 import json
 import os
 import signal
@@ -31,7 +32,7 @@ try:
     from genmonlib.generac_HPanel import HPanel
     from genmonlib.generac_powerzone_pro import PowerZonePro
     from genmonlib.myconfig import MyConfig
-    from genmonlib.mylog import SetupLogger
+    from genmonlib.mylog import CONSOLE_LOG_MAX_BYTES, SetupLogger, TrimConsoleLog
     from genmonlib.mymail import MyMail
     from genmonlib.mypipe import MyPipe
     from genmonlib.myplatform import MyPlatform
@@ -102,6 +103,7 @@ class Monitor(MySupport):
         self.WeatherAPIKey = None
         self.WeatherLocation = None
         self.UseMetric = False
+        self.Use24HourTime = False
         self.WeatherMinimum = True
         self.DisableWeather = False
         self.MyWeather = None
@@ -119,10 +121,7 @@ class Monitor(MySupport):
 
         self.console = SetupLogger("genmon_console", log_file="", stream=True)
 
-        if not MySupport.PermissionsOK():
-            self.LogConsole(
-                "You need to have root privileges to run this script.\nPlease try again, this time using 'sudo'."
-            )
+        if not MySupport.PermissionsOK(self.ConfigFilePath, log=self.console):
             sys.exit(1)
 
         if not os.path.isfile(os.path.join(self.ConfigFilePath, "genmon.conf")):
@@ -435,6 +434,10 @@ class Monitor(MySupport):
                     "metricweather", return_type=bool
                 )
 
+            self.Use24HourTime = self.config.ReadValue(
+                "use24hourtime", return_type=bool, default=False
+            )
+
             if self.config.HasOption("minimumweatherinfo"):
                 self.WeatherMinimum = self.config.ReadValue(
                     "minimumweatherinfo", return_type=bool
@@ -708,6 +711,11 @@ class Monitor(MySupport):
                 "restore.txt",
                 "aux_alarmlog.json"
             ]
+            # the programs' console logs (see mylog.py), when not empty
+            for Pattern in ["*_console.log", "*_console.log.1"]:
+                for LogFile in sorted(glob.glob(os.path.join(glob.escape(self.LogLocation), Pattern))):
+                    if os.path.getsize(LogFile) > 0:
+                        FilesToSend.append(os.path.basename(LogFile))
             # Files in /var/log
             for File in FilesToSend:
                 LogFile = os.path.join(self.LogLocation, File)
@@ -1248,6 +1256,8 @@ class Monitor(MySupport):
         StartInfo["version"] = ProgramDefaults.GENMON_VERSION
         StartInfo["code_hash"] = getattr(self, "CodeHash", "Unknown")
         StartInfo["sitename"] = self.SiteName
+        # the web UI shows times as 24 hour time (clocks, time inputs)
+        StartInfo["use24hourtime"] = getattr(self, "Use24HourTime", False)
         StartInfo["install"] = self.InstallTime
         StartInfo["python"] = (
             str(sys.version_info.major) + "." + str(sys.version_info.minor)
@@ -1418,6 +1428,7 @@ class Monitor(MySupport):
             try:
                 # check for software update
                 self.CheckSoftwareUpdate()
+                self.TrimConsoleLogs()
                 self.CommunicationsActive = self.Controller.CommunicationsAreActive()
 
                 if self.CommunicationsActive:
@@ -1458,6 +1469,25 @@ class Monitor(MySupport):
 
             if self.WaitForExit("ComWatchDog", WatchDogPollTime):
                 return
+
+    # ---------- Monitor::TrimConsoleLogs----------------------------------------
+    # genloader sends each program's console output to <program>_console.log
+    # (see mylog.py). Nothing else limits their size, so they are checked here
+    # every 10 minutes.
+    def TrimConsoleLogs(self):
+
+        try:
+            if time.time() - getattr(self, "LastConsoleLogCheck", 0) < 600:
+                return
+            self.LastConsoleLogCheck = time.time()
+            for path in glob.glob(os.path.join(glob.escape(self.LogLocation), "*_console.log")):
+                if TrimConsoleLog(path):
+                    self.LogError(
+                        "%s was larger than %d KB, the older output was moved to %s.1"
+                        % (path, CONSOLE_LOG_MAX_BYTES // 1024, path)
+                    )
+        except Exception as e1:
+            self.LogErrorLine("Error in TrimConsoleLogs: " + str(e1))
 
     # ---------- Monitor::CheckSoftwareUpdate------------------------------------
     def CheckSoftwareUpdate(self):
